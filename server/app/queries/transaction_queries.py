@@ -51,13 +51,14 @@ class TransactionQueries:
         result = await self.session.execute(select(Transaction).where(and_(*conditions)))
         return list(result.scalars().all())
 
-    async def orphaned(self, card_last4: str, bank_id: uuid.UUID) -> list[Transaction]:
+    async def orphaned(self, card_digits: str) -> list[Transaction]:
+        from sqlalchemy import cast
+        from sqlalchemy.dialects.postgresql import TEXT
         result = await self.session.execute(
             select(Transaction).where(
                 Transaction.card_id.is_(None),
-                Transaction.card_last4_raw == card_last4,
-                Transaction.bank_id_raw == bank_id,
-                Transaction.reconciliation_status == ReconciliationStatus.orphaned,
+                Transaction.card_digits_raw == card_digits,
+                cast(Transaction.reconciliation_status, TEXT) == "orphaned",
             )
         )
         return list(result.scalars().all())
@@ -95,6 +96,25 @@ class TransactionQueries:
             ).limit(1)
         )
         return result.scalar_one_or_none() is not None
+
+    async def cards_with_pending(self) -> list[tuple[uuid.UUID, str]]:
+        """Returns (card_id, month_str) pairs that have unmatched/orphaned transactions."""
+        result = await self.session.execute(
+            select(
+                Transaction.card_id,
+                func.to_char(Transaction.transaction_date, "YYYY-MM-01").label("month_str"),
+            )
+            .where(
+                Transaction.card_id.is_not(None),
+                Transaction.reconciliation_status.in_([
+                    ReconciliationStatus.unmatched,
+                    ReconciliationStatus.sms_only,
+                    ReconciliationStatus.statement_only,
+                ]),
+            )
+            .distinct()
+        )
+        return [(row.card_id, row.month_str) for row in result.all()]
 
     async def needs_review_count(self, card_id: uuid.UUID, month: date) -> int:
         result = await self.session.execute(

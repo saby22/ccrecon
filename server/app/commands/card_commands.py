@@ -9,8 +9,8 @@ from app.models.transaction import ReconciliationStatus, Transaction
 
 class CreateCardInput(BaseModel):
     card_name: str
-    bank_id: uuid.UUID
-    last4: str = Field(min_length=4, max_length=4)
+    last_digits: str = Field(min_length=4, max_length=6)
+    alias: str | None = None
     card_network: str
     billing_cycle_day: int = Field(ge=1, le=31)
     payment_due_day: int = Field(ge=1, le=31)

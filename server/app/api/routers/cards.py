@@ -1,12 +1,11 @@
 import uuid
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, status
 from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.dependencies import get_db
 from app.commands.card_commands import CardCommands, CreateCardInput
-from app.exceptions import NotFoundError
 from app.queries.card_queries import CardQueries
 from app.queries.transaction_queries import TransactionQueries
 
@@ -17,8 +16,8 @@ class CardResponse(BaseModel):
     model_config = {"from_attributes": True}
     id: uuid.UUID
     card_name: str
-    bank_id: uuid.UUID
-    last4: str
+    last_digits: str
+    alias: str | None
     card_network: str
     billing_cycle_day: int
     payment_due_day: int
@@ -47,8 +46,7 @@ async def create_card(
     async with session.begin():
         cmd = CardCommands(session)
         card = await cmd.create(data)
-        # Check for orphans
-        orphans = await TransactionQueries(session).orphaned(data.last4, data.bank_id)
+        orphans = await TransactionQueries(session).orphaned(data.last_digits)
 
     preview = [
         {"id": str(o.id), "amount": str(o.amount), "merchant": o.merchant_raw, "date": o.transaction_date.isoformat()}

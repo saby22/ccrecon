@@ -1,19 +1,21 @@
 import uuid
-from datetime import date
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 
 from pydantic import BaseModel
-from sqlalchemy import delete
+from sqlalchemy import delete, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.transaction import ReconciliationStatus, Transaction, TransactionSplit
 
+DEDUP_WINDOW_SECONDS = 30
+
 
 class CreateTransactionInput(BaseModel):
     card_id: uuid.UUID | None
-    card_last4_raw: str | None = None
-    bank_id_raw: uuid.UUID | None = None
+    card_digits_raw: str | None = None
+    owner_id: uuid.UUID | None = None
     amount: Decimal
     merchant_raw: str
     merchant_clean: str | None = None
@@ -50,11 +52,31 @@ class TransactionCommands:
         self.session = session
 
     async def create(self, input: CreateTransactionInput) -> CreateTransactionResult:
+        # Time-window dedup: same card+amount+merchant+source inserted within 30s
+        # = webhook retry or phone resend. Different inbox_id so the unique index
+        # won't catch it — we need to catch it here.
+        if input.card_id and input.inbox_id:
+            from sqlalchemy import cast
+            from sqlalchemy.dialects.postgresql import TEXT
+            window_start = datetime.now(timezone.utc) - timedelta(seconds=DEDUP_WINDOW_SECONDS)
+            existing = await self.session.execute(
+                select(Transaction).where(
+                    Transaction.card_id == input.card_id,
+                    Transaction.amount == input.amount,
+                    Transaction.merchant_raw == input.merchant_raw,
+                    cast(Transaction.source, TEXT) == input.source,
+                    Transaction.inbox_id != input.inbox_id,
+                    Transaction.created_at >= window_start,
+                ).limit(1)
+            )
+            if existing.scalar_one_or_none():
+                return CreateTransactionResult(transaction_id=None, was_duplicate=True)
+
         reconciliation_status = "orphaned" if input.card_id is None else "unmatched"
         txn = Transaction(
             card_id=input.card_id,
-            card_last4_raw=input.card_last4_raw,
-            bank_id_raw=input.bank_id_raw,
+            card_digits_raw=input.card_digits_raw,
+            owner_id=input.owner_id,
             amount=input.amount,
             merchant_raw=input.merchant_raw,
             merchant_clean=input.merchant_clean,

@@ -1,0 +1,18 @@
+syntax = "proto3";
+package ccrecon.public.processing_inbox;
+
+message Value {
+  string id = 1;
+  string source_type = 2;
+  string sender = 3;
+  string body = 4;
+  string received_at = 5;
+  string device_id = 6;
+  string workflow_id = 7;
+  string status = 8;
+  string error_message = 9;
+  string created_at = 10;
+  string locale_id = 11;
+  string __op = 12;
+  string __table = 13;
+}

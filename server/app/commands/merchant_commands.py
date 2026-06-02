@@ -1,5 +1,3 @@
-import uuid
-
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.merchant_alias import MerchantAlias
@@ -36,12 +34,3 @@ class MerchantCommands:
         await self.session.flush()
         return alias
 
-    async def auto_learn_sender_id(self, sender: str, bank_id: uuid.UUID) -> None:
-        from sqlalchemy import select
-        from app.models.bank import BankSenderId
-        result = await self.session.execute(
-            select(BankSenderId).where(BankSenderId.sender_id == sender)
-        )
-        if not result.scalar_one_or_none():
-            self.session.add(BankSenderId(bank_id=bank_id, sender_id=sender, auto_learned=True))
-            await self.session.flush()

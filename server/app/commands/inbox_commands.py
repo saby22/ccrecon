@@ -12,6 +12,7 @@ class SaveRawSMSInput(BaseModel):
     body: str
     received_at: datetime
     device_id: str | None = None
+    source_type: str = "sms"
 
 
 class InboxCommands:
@@ -20,7 +21,7 @@ class InboxCommands:
 
     async def save_raw_sms(self, input: SaveRawSMSInput) -> uuid.UUID:
         row = ProcessingInbox(
-            source_type="sms",
+            source_type=input.source_type,
             sender=input.sender,
             body=input.body,
             received_at=input.received_at,

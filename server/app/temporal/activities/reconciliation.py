@@ -17,6 +17,14 @@ from app.queries.transaction_queries import TransactionQueries
 
 
 @activity.defn
+async def list_cards_with_pending() -> list[dict]:
+    """Returns all (card_id, month_str) pairs that have unmatched transactions."""
+    async with get_session() as session:
+        pairs = await TransactionQueries(session).cards_with_pending()
+    return [{"card_id": str(card_id), "month_str": month_str} for card_id, month_str in pairs]
+
+
+@activity.defn
 async def load_transaction_sets(card_id: str, month_str: str) -> dict:
     m = date.fromisoformat(month_str)
     async with get_session() as session:

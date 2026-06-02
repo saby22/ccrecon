@@ -1,0 +1,43 @@
+syntax = "proto3";
+package ccrecon.public.transactions;
+
+import "confluent/type/decimal.proto";
+
+message Value {
+  string id = 1;
+  string card_id = 2;
+  string card_last4_raw = 3;
+  confluent.type.Decimal amount = 4 [(confluent.field_meta) = {
+    params: [
+      {
+        value: "10",
+        key: "precision"
+      },
+      {
+        value: "2",
+        key: "scale"
+      }
+    ]
+  }];
+  string merchant_raw = 5;
+  string merchant_clean = 6;
+  string category = 7;
+  int32 transaction_date = 8;
+  string transaction_type = 9;
+  string source = 10;
+  string owner_id = 11;
+  string split_type = 12;
+  string reconciliation_status = 13;
+  string matched_transaction_id = 14;
+  string linked_transaction_id = 15;
+  string raw_text = 16;
+  double confidence_score = 17;
+  bool needs_review = 18;
+  bool is_bank_charge = 19;
+  string inbox_id = 20;
+  string notes = 21;
+  string created_at = 22;
+  string updated_at = 23;
+  string __op = 24;
+  string __table = 25;
+}

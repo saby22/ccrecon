@@ -1,16 +1,31 @@
 """
 Workflow 1: SMSIngestionWorkflow
-9 activities in order per the plan.
+
+Temporal best practices:
+- workflow.run() contains ZERO I/O — only activity calls
+- All multi-arg activities use args=[] (Temporal SDK requirement)
+- Each activity has explicit start_to_close_timeout and RetryPolicy
+- Workflow ID deterministic (sms-{inbox_id}) → safe to dedup on retry
+- Cleanup (status update) runs on every exit path
 """
 
-import uuid
 from datetime import timedelta
 
 from temporalio import workflow
 from temporalio.common import RetryPolicy
 
 with workflow.unsafe.imports_passed_through():
-    from app.config import settings  # noqa: F401 — needed for passthrough
+    from app.temporal.activities.inbox import (
+        BankResult,
+        CardResult,
+        auto_learn_sender,
+        check_cross_source_dedup,
+        check_transaction_dedup,
+        lookup_bank_by_sender,
+        lookup_card_by_bank_last4,
+        save_transaction,
+        update_inbox_status,
+    )
     from app.temporal.activities.normalization import normalize_merchant
     from app.temporal.activities.ownership import AttributionInput, attribute_ownership
     from app.temporal.activities.parsing import (
@@ -18,6 +33,10 @@ with workflow.unsafe.imports_passed_through():
         parse_sms_activity,
         run_keyword_filter,
     )
+
+_RETRY_DB = RetryPolicy(maximum_attempts=3, initial_interval=timedelta(seconds=1), backoff_coefficient=2.0)
+_RETRY_LLM = RetryPolicy(maximum_attempts=3, initial_interval=timedelta(seconds=2), backoff_coefficient=2.0)
+_RETRY_ONCE = RetryPolicy(maximum_attempts=1)
 
 
 @workflow.defn
@@ -28,152 +47,120 @@ class SMSIngestionWorkflow:
         msg = await workflow.execute_activity(
             load_raw_message, inbox_id,
             start_to_close_timeout=timedelta(seconds=10),
-            retry_policy=RetryPolicy(maximum_attempts=1),
+            retry_policy=_RETRY_DB,
         )
 
         # 2. Keyword filter
-        is_txn = await workflow.execute_activity(
+        passed = await workflow.execute_activity(
             run_keyword_filter, msg.body,
             start_to_close_timeout=timedelta(seconds=5),
-            retry_policy=RetryPolicy(maximum_attempts=1),
+            retry_policy=_RETRY_ONCE,
         )
-        if not is_txn:
-            await _update_inbox(inbox_id, "filtered")
+        if not passed:
+            await _mark(inbox_id, "filtered")
             return "filtered"
 
-        # 3. Parse with LLM — bank lookup happens inside activity
-        bank_name = await _get_bank_name(inbox_id, msg.sender)
-        parsed = await workflow.execute_activity(
-            parse_sms_activity, msg.body, bank_name,
+        # 3. Lookup bank by sender ID
+        bank: BankResult = await workflow.execute_activity(
+            lookup_bank_by_sender, msg.sender,
             start_to_close_timeout=timedelta(seconds=10),
-            retry_policy=RetryPolicy(maximum_attempts=3, initial_interval=timedelta(seconds=2),
-                                     backoff_coefficient=2.0),
+            retry_policy=_RETRY_DB,
+        )
+        if not bank.found:
+            await _mark(inbox_id, "failed", error=f"Unknown sender: {msg.sender}")
+            return "failed_unknown_sender"
+
+        # 4. Parse SMS with LLM
+        parsed: dict | None = await workflow.execute_activity(
+            parse_sms_activity,
+            args=[msg.body, bank.bank_name],
+            start_to_close_timeout=timedelta(seconds=15),
+            retry_policy=_RETRY_LLM,
         )
         if not parsed:
-            await _update_inbox(inbox_id, "filtered")
-            return "filtered"
+            await _mark(inbox_id, "filtered")
+            return "filtered_not_transaction"
 
-        # 4. Card lookup
-        card_id, bank_id = await _lookup_card(parsed["card_last4"], bank_name, inbox_id)
-
-        # 5. Dedup check
-        is_dup = await _check_dedup(card_id, parsed, "sms")
-        if is_dup:
-            await _update_inbox(inbox_id, "completed")
-            return "duplicate"
-
-        # 6. Merchant normalize
-        merchant = await workflow.execute_activity(
-            normalize_merchant, parsed["merchant_name"],
-            start_to_close_timeout=timedelta(seconds=15),
-            retry_policy=RetryPolicy(maximum_attempts=2),
+        # 5. Lookup card
+        card: CardResult = await workflow.execute_activity(
+            lookup_card_by_bank_last4,
+            args=[bank.bank_id, parsed["card_last4"]],
+            start_to_close_timeout=timedelta(seconds=10),
+            retry_policy=_RETRY_DB,
         )
 
-        # 7-8. Save transaction + attribute ownership
-        txn_id = await _save_transaction(parsed, merchant, card_id, bank_id, inbox_id)
-        if card_id and txn_id:
+        # 6. Same-source dedup
+        is_dup = await workflow.execute_activity(
+            check_transaction_dedup,
+            args=[card.card_id, str(parsed["amount"]), parsed["transaction_date"], parsed["merchant_name"], "sms"],
+            start_to_close_timeout=timedelta(seconds=10),
+            retry_policy=_RETRY_DB,
+        )
+        if is_dup:
+            await _mark(inbox_id, "completed")
+            return "duplicate"
+
+        # 7. Cross-source dedup — skip if matching email_alert exists within ±1 day
+        if card.card_id and await workflow.execute_activity(
+            check_cross_source_dedup,
+            args=[card.card_id, str(parsed["amount"]), parsed["transaction_date"]],
+            start_to_close_timeout=timedelta(seconds=10),
+            retry_policy=_RETRY_DB,
+        ):
+            await _mark(inbox_id, "completed")
+            return "duplicate_cross_source"
+
+        # 8. Normalize merchant
+        merchant: dict = await workflow.execute_activity(
+            normalize_merchant, parsed["merchant_name"],
+            start_to_close_timeout=timedelta(seconds=15),
+            retry_policy=_RETRY_LLM,
+        )
+
+        # 9. Save transaction
+        txn_result = await workflow.execute_activity(
+            save_transaction,
+            args=[parsed, merchant, card, "sms", inbox_id],
+            start_to_close_timeout=timedelta(seconds=15),
+            retry_policy=_RETRY_DB,
+        )
+        if txn_result.was_duplicate:
+            await _mark(inbox_id, "completed")
+            return "duplicate"
+
+        # 10. Attribute ownership (skip for orphans)
+        if not txn_result.was_orphan and txn_result.transaction_id and card.card_owner_id:
             await workflow.execute_activity(
                 attribute_ownership,
                 AttributionInput(
-                    transaction_id=txn_id,
-                    card_id=card_id,
+                    transaction_id=txn_result.transaction_id,
+                    card_id=card.card_id,
                     merchant_clean=merchant.get("merchant_clean"),
                     is_bank_charge=False,
                     linked_transaction_id=None,
                     amount=str(parsed["amount"]),
                     transaction_date=parsed["transaction_date"],
                 ),
-                start_to_close_timeout=timedelta(seconds=10),
-                retry_policy=RetryPolicy(maximum_attempts=1),
+                start_to_close_timeout=timedelta(seconds=15),
+                retry_policy=_RETRY_DB,
             )
 
-        # 9. Auto-learn sender ID
-        await _auto_learn_sender(msg.sender, bank_id, inbox_id)
-
-        await _update_inbox(inbox_id, "completed")
-        return "processed"
-
-
-# ── Internal helpers (local activities or direct DB calls encapsulated as functions) ──
-
-async def _update_inbox(inbox_id: str, status: str) -> None:
-    """Best-effort status update — not retried."""
-    from app.database import get_session
-    from app.commands.inbox_commands import InboxCommands
-    async with get_session() as session:
-        async with session.begin():
-            await InboxCommands(session).update_inbox_status(uuid.UUID(inbox_id), status)
-
-
-async def _get_bank_name(inbox_id: str, sender: str) -> str:
-    from app.database import get_session
-    from app.queries.merchant_queries import MerchantQueries
-    async with get_session() as session:
-        bank = await MerchantQueries(session).lookup_bank_by_sender(sender)
-        return bank.name if bank else "Unknown"
-
-
-async def _lookup_card(last4: str, bank_name: str, inbox_id: str) -> tuple[str | None, str | None]:
-    from app.database import get_session
-    from app.queries.merchant_queries import MerchantQueries
-    from app.queries.card_queries import CardQueries
-    async with get_session() as session:
-        bank = await MerchantQueries(session).lookup_bank_by_sender(bank_name)
-        if not bank:
-            return None, None
-        card = await CardQueries(session).by_last4(bank.id, last4)
-        return (str(card.id) if card else None), str(bank.id)
-
-
-async def _check_dedup(card_id: str | None, parsed: dict, source: str) -> bool:
-    if not card_id:
-        return False
-    from app.database import get_session
-    from app.queries.transaction_queries import TransactionQueries
-    from decimal import Decimal
-    from datetime import date
-    async with get_session() as session:
-        return await TransactionQueries(session).check_dedup(
-            uuid.UUID(card_id),
-            Decimal(str(parsed["amount"])),
-            date.fromisoformat(parsed["transaction_date"]),
-            parsed["merchant_name"],
-            source,
+        # 11. Auto-learn sender ID (best effort, no retry)
+        await workflow.execute_activity(
+            auto_learn_sender,
+            args=[msg.sender, bank.bank_id],
+            start_to_close_timeout=timedelta(seconds=5),
+            retry_policy=_RETRY_ONCE,
         )
 
-
-async def _save_transaction(parsed: dict, merchant: dict, card_id: str | None, bank_id: str | None, inbox_id: str) -> str | None:
-    from app.database import get_session
-    from app.commands.transaction_commands import CreateTransactionInput, TransactionCommands
-    from decimal import Decimal
-    from datetime import date
-    async with get_session() as session:
-        async with session.begin():
-            cmd = TransactionCommands(session)
-            result = await cmd.create(CreateTransactionInput(
-                card_id=uuid.UUID(card_id) if card_id else None,
-                bank_id_raw=uuid.UUID(bank_id) if (not card_id and bank_id) else None,
-                card_last4_raw=parsed.get("card_last4") if not card_id else None,
-                amount=Decimal(str(parsed["amount"])),
-                merchant_raw=parsed["merchant_name"],
-                merchant_clean=merchant.get("merchant_clean"),
-                category=merchant.get("category"),
-                transaction_date=date.fromisoformat(parsed["transaction_date"]),
-                transaction_type=parsed["transaction_type"],
-                source="sms",
-                raw_text=parsed.get("notes", ""),
-                confidence_score=float(parsed.get("confidence", 1.0)),
-                needs_review=float(parsed.get("confidence", 1.0)) < 0.5,
-                inbox_id=uuid.UUID(inbox_id),
-            ))
-            return str(result.transaction_id) if not result.was_duplicate else None
+        await _mark(inbox_id, "completed", workflow_id=workflow.info().workflow_id)
+        return "orphaned" if txn_result.was_orphan else "processed"
 
 
-async def _auto_learn_sender(sender: str, bank_id: str | None, inbox_id: str) -> None:
-    if not bank_id:
-        return
-    from app.database import get_session
-    from app.commands.ownership_commands import OwnershipCommands
-    async with get_session() as session:
-        async with session.begin():
-            await OwnershipCommands(session).auto_learn_sender_id(sender, uuid.UUID(bank_id))
+async def _mark(inbox_id: str, status: str, workflow_id: str | None = None, error: str | None = None) -> None:
+    await workflow.execute_activity(
+        update_inbox_status,
+        args=[inbox_id, status, workflow_id, error],
+        start_to_close_timeout=timedelta(seconds=10),
+        retry_policy=RetryPolicy(maximum_attempts=3),
+    )

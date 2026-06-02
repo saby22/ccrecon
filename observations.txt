@@ -1,0 +1,14 @@
+1. configs have default values? Not every config should have default values. If some configs are not present, 
+the startup should result in an error. 
+2. http exceptions should always follow the http problem api standard. we will pick which ones are important from the problem api later because not everything is required all the time
+3. database pool size and max pool size (I do not know what this is) should be configurable via the config. Explain the options of sql alchemy
+4. What is SQLAlchemy declaarative base
+5. Bank moel -> statement format? auto_learned?
+6. Family members -> probably give option to include friends... in that case it would be incorrect to call it family member innit? relationship should be enum? probably include enums for dedup
+7. Card -> need to store last 6 digits sometimes as well...card network...enum?
+8. In alembic, you define the models as well as the ddl separately?
+9. Can we separate all the commands into a separate layer called DTO?
+10. enable_auto_commit=False, what does this mean in kafka?
+11. What is extra in  logger.info("Kafka consumer started", extra={"topic": settings.KAFKA_TOPIC_INBOX})
+12. uto_offset_reset="earliest", which means by deault it will always read from the last saved offset? When is that behaviour fine vs not fine. What happens if too many records pile up. Are offsets moved automatically?
+13. Is the debezium connector following any encoding like protobuf? If not can that be implemented? i like strong interfaces

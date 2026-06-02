@@ -67,13 +67,7 @@ async def _get_bank_for_card(card_id: str) -> str:
     from app.queries.card_queries import CardQueries
     async with get_session() as session:
         card = await CardQueries(session).by_id(uuid.UUID(card_id))
-        if card:
-            from app.queries.merchant_queries import MerchantQueries
-            bank = await session.get(
-                __import__("app.models.bank", fromlist=["Bank"]).Bank, card.bank_id
-            )
-            return bank.name if bank else "Unknown"
-    return "Unknown"
+        return card.card_name if card else "Unknown"
 
 
 async def _save_import(card_id: str, month_str: str, parsed: dict, file_path: str) -> None:

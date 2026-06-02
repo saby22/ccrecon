@@ -1,0 +1,22 @@
+{
+  "title": "ccrecon — Traces",
+  "uid": "ccrecon-traces",
+  "schemaVersion": 38,
+  "version": 1,
+  "refresh": "30s",
+  "time": { "from": "now-1h", "to": "now" },
+  "panels": [
+    {
+      "id": 1, "type": "traces", "gridPos": {"h":20,"w":24,"x":0,"y":0},
+      "title": "Traces Explorer",
+      "datasource": {"uid":"tempo","type":"tempo"},
+      "targets": [
+        {
+          "queryType": "traceql",
+          "query": "{resource.service.name=~\"ccrecon\"}",
+          "tableType": "traces"
+        }
+      ]
+    }
+  ]
+}

@@ -14,7 +14,31 @@ from app.observability.tracing import traced
 
 class ParsedSMS(BaseModel):
     amount: Decimal
-    card_last4: str
+    card_digits: str  # last 4 or 6 digits depending on what's in the SMS
+    merchant_name: str
+    transaction_type: Literal["debit", "credit", "refund", "fee", "interest",
+                               "annual_fee", "reward_redemption", "gst", "emi", "reversal"]
+    transaction_date: date
+    currency: str = "INR"
+    confidence: float
+    is_transaction: bool
+    notes: str | None = None
+
+
+class CardIdentificationResult(BaseModel):
+    card_id: str | None = None  # UUID of matched card, null if not found
+    card_digits: str = ""        # digits extracted from SMS regardless of match
+    confidence: float = 0.0
+
+
+class ParsedSMSWithCard(BaseModel):
+    """Unified parse + card identification result — one LLM call does both."""
+    # Card identification
+    card_id: str | None = None
+    card_digits: str = ""
+    card_match_confidence: float = 0.0
+    # Transaction fields
+    amount: Decimal
     merchant_name: str
     transaction_type: Literal["debit", "credit", "refund", "fee", "interest",
                                "annual_fee", "reward_redemption", "gst", "emi", "reversal"]
@@ -73,12 +97,42 @@ class LLMClientProtocol(Protocol):
 
 # ── Prompts ──
 
-SMS_PARSER_SYSTEM_PROMPT = """You parse Indian bank SMS transaction alerts into structured data.
-Extract: amount (number, always positive), card_last4 (4 digits), merchant_name (as-is),
-transaction_type (debit/credit/refund/fee/interest/annual_fee/reward_redemption/gst/emi/reversal),
+SMS_PARSER_SYSTEM_PROMPT = """You parse credit card SMS transaction alerts into structured data.
+Extract: amount (number, always positive), card_digits (last 4 or 6 digits of the card number as shown in the SMS — use exactly what appears),
+merchant_name (as-is from SMS), transaction_type (debit/credit/refund/fee/interest/annual_fee/reward_redemption/gst/emi/reversal),
 transaction_date (YYYY-MM-DD), currency (default INR), confidence (0-1), is_transaction (bool).
 For international SMS, store currency and extract INR amount if available.
 If not a transaction (OTP, promo, balance check) → is_transaction: false."""
+
+CARD_IDENTIFICATION_PROMPT = """Identify which credit card a transaction SMS belongs to.
+You are given a list of registered cards (id, name, last_digits — 4 or 6 digits, optional alias) and an SMS.
+Return:
+- card_id: UUID of the matching card (null if none match or digits not in SMS)
+- card_digits: the digits extracted from the SMS (4 or 6 digits, empty string if not present)
+- confidence: 0.0-1.0
+
+Match primarily by card digits. Use card name/alias to disambiguate if multiple cards share the same digits.
+If card digits are absent from SMS, return null for card_id."""
+
+PARSE_AND_IDENTIFY_PROMPT = """You parse credit card SMS transaction alerts and identify which card the transaction belongs to.
+
+You are given a list of registered cards (id, name, last_digits — 4 or 6 digits, optional alias) and an SMS.
+
+Return all fields:
+- card_id: UUID of the matching card (null if not found)
+- card_digits: last 4 or 6 digits extracted from the SMS (empty string if not present)
+- card_match_confidence: 0.0-1.0 confidence in card match
+- amount: transaction amount, always positive
+- merchant_name: merchant name exactly as in SMS
+- transaction_type: debit/credit/refund/fee/interest/annual_fee/reward_redemption/gst/emi/reversal
+- transaction_date: YYYY-MM-DD
+- currency: currency code from SMS (default INR — detect from symbols: ₹=INR, $=USD, £=GBP, €=EUR, Bs.=VES etc.)
+- confidence: overall parse confidence 0.0-1.0
+- is_transaction: false for OTP, promo, balance inquiry, marketing messages
+- notes: any extra context (optional)
+
+Match card by digits first. Use card name/alias to disambiguate if multiple cards share digits.
+Parse currency from SMS regardless of which card matched — the SMS is the source of truth."""
 
 STATEMENT_PARSER_SYSTEM_PROMPT = """Parse credit card statement text into structured transaction lines.
 Merge rows split across page boundaries. Extract INR billed amount for international transactions.
@@ -140,11 +194,43 @@ class LiteLLMClient:
             llm_api_calls_total.labels(operation=operation, status="error").inc()
             raise
 
-    async def parse_sms(self, raw_text: str, bank: str) -> ParsedSMS | None:
+    async def parse_and_identify(self, sms_body: str, sender: str, cards: list[dict]) -> ParsedSMSWithCard:
+        cards_text = "\n".join(
+            f"- id={c['id']} name={c['name']} last_digits={c['last4']}" +
+            (f" alias={c['alias']}" if c.get("alias") else "")
+            for c in cards
+        ) if cards else "(no cards registered)"
+        return await self._call(
+            messages=[
+                {"role": "system", "content": PARSE_AND_IDENTIFY_PROMPT},
+                {"role": "user", "content": f"Registered cards:\n{cards_text}\n\nSender: {sender}\nSMS: {sms_body}"},
+            ],
+            response_model=ParsedSMSWithCard,
+            operation="parse_and_identify",
+        )
+
+    async def identify_card(self, sms_body: str, sender: str, cards: list[dict]) -> CardIdentificationResult:
+        if not cards:
+            return CardIdentificationResult()
+        cards_text = "\n".join(
+            f"- id={c['id']} name={c['name']} last4={c['last4']}" +
+            (f" alias={c['alias']}" if c.get("alias") else "")
+            for c in cards
+        )
+        return await self._call(
+            messages=[
+                {"role": "system", "content": CARD_IDENTIFICATION_PROMPT},
+                {"role": "user", "content": f"Registered cards:\n{cards_text}\n\nSender: {sender}\nSMS: {sms_body}"},
+            ],
+            response_model=CardIdentificationResult,
+            operation="card_identify",
+        )
+
+    async def parse_sms(self, raw_text: str, sender: str, system_prompt: str | None = None) -> ParsedSMS | None:
         result: ParsedSMS = await self._call(
             messages=[
-                {"role": "system", "content": SMS_PARSER_SYSTEM_PROMPT},
-                {"role": "user", "content": f"Bank: {bank}\nSMS: {raw_text}"},
+                {"role": "system", "content": system_prompt or SMS_PARSER_SYSTEM_PROMPT},
+                {"role": "user", "content": f"Sender: {sender}\nSMS: {raw_text}"},
             ],
             response_model=ParsedSMS,
             operation="sms_parse",

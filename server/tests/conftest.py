@@ -1,3 +1,12 @@
+import os
+
+# Set required env vars before any app module is imported.
+# These are test-only values — never real credentials.
+os.environ.setdefault("DATABASE_URL", "postgresql+asyncpg://ccrecon:localdev@localhost:5432/ccrecon_test")
+os.environ.setdefault("DATABASE_SYNC_URL", "postgresql://ccrecon:localdev@localhost:5432/ccrecon_test")
+os.environ.setdefault("ANTHROPIC_API_KEY", "test-key-not-real")
+os.environ.setdefault("WEBHOOK_SECRET", "test-secret")
+
 import asyncio
 import uuid
 from datetime import date, datetime, timezone

@@ -52,8 +52,7 @@ class Transaction(Base):
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
     card_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("cards.id"))
-    card_last4_raw: Mapped[str | None] = mapped_column(Text)
-    bank_id_raw: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("banks.id"))
+    card_digits_raw: Mapped[str | None] = mapped_column(Text)  # last 4 or 6 digits when card unmatched
     amount: Mapped[Decimal] = mapped_column(Numeric(10, 2), nullable=False)
     merchant_raw: Mapped[str] = mapped_column(Text, nullable=False)
     merchant_clean: Mapped[str | None] = mapped_column(Text)
@@ -65,7 +64,7 @@ class Transaction(Base):
     source: Mapped[TransactionSource] = mapped_column(
         Enum(TransactionSource, name="transaction_source"), nullable=False
     )
-    owner_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("family_members.id"))
+    owner_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("persons.id"))
     split_type: Mapped[SplitType | None] = mapped_column(Enum(SplitType, name="split_type_enum"))
     reconciliation_status: Mapped[ReconciliationStatus] = mapped_column(
         Enum(ReconciliationStatus, name="reconciliation_status"),
@@ -87,15 +86,16 @@ class Transaction(Base):
 
     __table_args__ = (
         Index("idx_txn_card_date", "card_id", "transaction_date"),
+        Index("idx_txn_dedup_window", "card_id", "source", "created_at"),
         Index("idx_txn_card_status_source", "card_id", "reconciliation_status", "source"),
         Index("idx_txn_needs_review", "needs_review", "card_id", postgresql_where="needs_review = true"),
-        Index("idx_txn_orphaned", "card_last4_raw", "bank_id_raw", postgresql_where="card_id IS NULL"),
-        Index("idx_txn_dedup_sms", "card_id", "amount", "transaction_date", "merchant_raw",
-              unique=True, postgresql_where="source = 'sms'"),
+        Index("idx_txn_orphaned", "card_digits_raw", postgresql_where="card_id IS NULL"),
+        Index("idx_txn_dedup_sms", "inbox_id",
+              unique=True, postgresql_where="source = 'sms' AND inbox_id IS NOT NULL"),
+        Index("idx_txn_dedup_email_alert", "inbox_id",
+              unique=True, postgresql_where="source = 'email_alert' AND inbox_id IS NOT NULL"),
         Index("idx_txn_dedup_statement", "card_id", "amount", "transaction_date", "merchant_raw",
               unique=True, postgresql_where="source = 'statement'"),
-        Index("idx_txn_dedup_email_alert", "card_id", "amount", "transaction_date", "merchant_raw",
-              unique=True, postgresql_where="source = 'email_alert'"),
     )
 
 
@@ -104,7 +104,7 @@ class TransactionSplit(Base):
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
     transaction_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("transactions.id", ondelete="CASCADE"), nullable=False)
-    family_member_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("family_members.id"), nullable=False)
+    person_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("persons.id"), nullable=False)
     ratio: Mapped[Decimal] = mapped_column(Numeric(3, 2), nullable=False)
     amount: Mapped[Decimal] = mapped_column(Numeric(10, 2), nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
@@ -112,6 +112,6 @@ class TransactionSplit(Base):
     transaction: Mapped[Transaction] = relationship(back_populates="splits")
 
     __table_args__ = (
-        UniqueConstraint("transaction_id", "family_member_id"),
-        Index("idx_splits_member", "family_member_id"),
+        UniqueConstraint("transaction_id", "person_id"),
+        Index("idx_splits_person", "person_id"),
     )

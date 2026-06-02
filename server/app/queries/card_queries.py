@@ -10,12 +10,6 @@ class CardQueries:
     def __init__(self, session: AsyncSession) -> None:
         self.session = session
 
-    async def by_last4(self, bank_id: uuid.UUID, last4: str) -> Card | None:
-        result = await self.session.execute(
-            select(Card).where(Card.bank_id == bank_id, Card.last4 == last4, Card.is_active.is_(True))
-        )
-        return result.scalar_one_or_none()
-
     async def by_id(self, card_id: uuid.UUID) -> Card | None:
         return await self.session.get(Card, card_id)
 

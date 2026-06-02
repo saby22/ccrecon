@@ -1,7 +1,7 @@
 import uuid
 from datetime import datetime
 
-from sqlalchemy import DateTime, Index, Text, Uuid, func
+from sqlalchemy import DateTime, ForeignKey, Index, Text, Uuid, func
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.models.base import Base
@@ -16,6 +16,7 @@ class ProcessingInbox(Base):
     body: Mapped[str] = mapped_column(Text, nullable=False)
     received_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     device_id: Mapped[str | None] = mapped_column(Text)
+    locale_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("locales.id"), nullable=True)
     workflow_id: Mapped[str | None] = mapped_column(Text)
     status: Mapped[str] = mapped_column(Text, nullable=False, default="received")
     error_message: Mapped[str | None] = mapped_column(Text)

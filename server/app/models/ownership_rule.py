@@ -14,7 +14,7 @@ class OwnershipRule(Base):
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
     merchant_pattern: Mapped[str] = mapped_column(Text, nullable=False, unique=True)
-    default_owner_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("family_members.id"), nullable=False)
+    default_owner_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("persons.id"), nullable=False)
     default_split_type: Mapped[SplitType] = mapped_column(
         Enum(SplitType, name="split_type_enum", create_type=False), nullable=False, default=SplitType.full
     )
@@ -34,9 +34,9 @@ class OwnershipRuleSplit(Base):
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
     rule_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("ownership_rules.id", ondelete="CASCADE"), nullable=False)
-    family_member_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("family_members.id"), nullable=False)
+    person_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("persons.id"), nullable=False)
     ratio: Mapped[Decimal] = mapped_column(Numeric(3, 2), nullable=False)
 
     rule: Mapped[OwnershipRule] = relationship(back_populates="rule_splits")
 
-    __table_args__ = (UniqueConstraint("rule_id", "family_member_id"),)
+    __table_args__ = (UniqueConstraint("rule_id", "person_id"),)
